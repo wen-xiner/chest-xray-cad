@@ -1,0 +1,156 @@
+# chest-xray-cad
+
+胸片病灶分析与辅助诊断系统（科研原型，仅供科研与教学使用，不作为临床诊断依据）。
+
+在单一多任务框架下同时输出**病灶类别**（多标签分类）与**病灶区域**（像素级分割），
+两路输出共享同一编码器，并以热力图与掩膜叠加的形式呈现判断依据，辅助影像科医师阅片与报告撰写。
+
+## 技术栈
+
+| 层次 | 选型 |
+|---|---|
+| 应用层 | Vue 3 + Vite |
+| 服务层 | FastAPI + SQLAlchemy，ONNX Runtime 推理 |
+| 算法层 | PyTorch 训练，导出 ONNX 部署 |
+| 数据层 | SQLite（开发）/ MySQL（部署），影像以文件独立存储 |
+
+## 目录结构
+
+```
+chest-xray-cad/
+├── backend/                  # FastAPI 服务
+│   ├── app/
+│   │   ├── api/v1/           # auth / images / analyses / reports / users / admin
+│   │   ├── core/             # 配置、安全、病理标签体系
+│   │   ├── db/               # 基类、会话、初始化种子
+│   │   ├── models/           # ORM 实体（16 张表）
+│   │   ├── schemas/          # Pydantic 出入参
+│   │   ├── services/         # 影像解析、推理引擎、任务队列、报告生成、PDF
+│   │   └── main.py
+│   ├── storage/              # 影像 / 缓存 / 权重 / 归档 PDF（运行期产物，不入库）
+│   ├── tests/                # 85 个用例（标准库 unittest）
+│   └── requirements.txt
+├── frontend/                 # Vue 3 前端
+│   └── src/
+│       ├── api/              # 接口封装
+│       ├── components/       # 影像查看器、上传对话框、鉴权图片等
+│       ├── layouts/          # 带侧边栏的主布局
+│       ├── stores/           # 认证状态
+│       └── views/            # 登录 / 影像管理 / 阅片工作台 / 报告 / 系统管理
+├── ml/                       # 训练与评测（尚未开始）
+│   ├── configs/  data/  datasets/  models/  scripts/
+└── docs/
+```
+
+## 快速开始
+
+### 后端
+
+```bash
+cd backend
+python -m venv .venv
+.venv/Scripts/python.exe -m pip install -r requirements.txt   # Linux/macOS 用 .venv/bin/python
+.venv/Scripts/python.exe -m app.db.init_db                    # 建表 + 种子数据
+.venv/Scripts/python.exe -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+接口文档：`http://<本机IP>:8000/docs`
+
+### 前端
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+默认监听 `0.0.0.0:5173`，同局域网的其他设备可直接用 `http://<本机IP>:5173` 访问。
+只想本机访问时用 `VITE_DEV_HOST=127.0.0.1 npm run dev`。
+
+前端通过 Vite 代理转发 `/api` 与 `/health` 到后端，浏览器不直连 8000，因此不存在跨域问题。
+
+### 默认账号
+
+初始化脚本会创建以下账号，**首次登录后请立即修改密码**：
+
+| 账号 | 初始密码 | 角色 | 能做什么 |
+|---|---|---|---|
+| `admin` | `Admin@12345` | 系统管理员 | 全部功能 |
+| — | — | 影像技师 | 上传影像、质量初检 |
+
+其余角色（诊断医师 / 审核医师）需要在「系统管理 → 用户与权限」里新建账号并分配。
+
+密码以 PBKDF2-HMAC-SHA256（60 万次迭代）存储，不可逆；忘记密码只能由管理员重置。
+
+## 局域网访问
+
+服务默认绑定 `0.0.0.0`。若从其他设备访问不通，通常是 Windows 防火墙拦截：
+
+```powershell
+# 以管理员身份运行
+New-NetFirewallRule -DisplayName "CXR Backend" -Direction Inbound -LocalPort 8000 -Protocol TCP -Action Allow
+New-NetFirewallRule -DisplayName "CXR Frontend" -Direction Inbound -LocalPort 5173 -Protocol TCP -Action Allow
+```
+
+网络位置被识别为「公用」时入站策略更严格，必要时把该网络改为「专用」。
+
+## 功能模块
+
+| 模块 | 后端 | 前端 |
+|---|---|---|
+| 用户与权限（账号、角色、权限、停用、重置密码） | 完成 | 完成 |
+| 影像数据管理（上传、解析、检索、质量初检） | 完成 | 完成 |
+| 智能分析（任务队列、进度轮询、结果落库、热力图/掩膜） | 完成（引擎为假模型） | 完成 |
+| 结果可视化（三层叠加、窗宽窗位、病灶定位） | 完成 | 完成 |
+| 诊断报告（草稿生成、编辑、提交、双签、PDF 归档） | 完成 | 完成 |
+| 系统与模型管理（审计日志） | 完成 | 完成 |
+| 系统与模型管理（模型版本导入/启用回退、按类别配阈值） | **未实现** | 只读展示 |
+
+模型版本相关接口没做，是因为真实模型尚未训练：没有 ONNX 权重时「导入」只能建空壳，
+「按类别配阈值」也没有实际模型可调。数据库表与字段已就绪。
+
+## 当前状态与限制
+
+- **推理引擎是假模型**。`services/inference.py` 里的 `MockEngine` 输出与输入相关且可复现，
+  但没有任何医学意义。真实模型导出 ONNX 后，把权重放进 `storage/models/`，
+  在模型版本表登记并启用即可切换，业务代码不需要改动（`get_engine()` 按权重是否存在自动选择）。
+- **算法部分尚未开始**：没有训练脚本、没有评测结果，`ml/` 目前只有配置骨架和数据集划分清单。
+- 数据集只提交了标注表与官方划分清单（约 11MB），图像本体不入库。
+  ChestX-ray14 实际是 PNG 而非 DICOM，SIIM-ACR 才是 DICOM，因此系统按两种格式分别处理。
+- 任务队列是进程内单 worker 线程池，未引入 Celery/Redis。SQLite 并发写入容易锁表，
+  串行处理牺牲吞吐换稳定；换 MySQL 后可放开并发。
+
+## 测试
+
+```bash
+cd backend
+.venv/Scripts/python.exe -m unittest discover -s tests -p "test_*.py"
+```
+
+覆盖认证与鉴权、影像上传与检索、分析任务全链路、报告流转与双签、用户管理与审计，
+共 85 个用例。前端暂无自动化测试。
+
+## 数据集
+
+| 数据集 | 规模 | 用途 |
+|---|---|---|
+| NIH ChestX-ray14 | 112,120 张，14 类多标签，984 个边界框 | 分类训练与评测、热力图定位评测 |
+| SIIM-ACR 气胸分割 | 12,047 张，含像素级掩膜 | 分割分支训练与 Dice 评测 |
+
+两者均无需资格申请。国内可从 HuggingFace 镜像获取（`hf-mirror.com`，仓库 `alkzar90/NIH-Chest-X-ray-dataset`），
+Kaggle 亦可但下载需先完成手机验证。数据集**不入版本库**。
+
+注意两个标签命名不一致的地方：标签表用 `Infiltration`，边界框文件用 `Infiltrate`；
+`Pleural_Thickening` 带下划线。系统内已统一，见 `core/labels.py`。
+
+## 目标指标
+
+- 分类：14 类宏平均 AUC ≥ 0.80；积液 / 浸润 / 肺不张 / 心脏扩大 / 肿块五类各 ≥ 0.85
+- 分割：Dice ≥ 0.70
+- 可解释性：热力图高响应区与边界框的平均 IoU，多阈值命中率
+
+> 以上为目标值，最终以实测为准；未达标项如实报告并分析原因。
+
+## 许可
+
+科研与教学用途。未取得医疗器械注册证，不得用于临床诊断。

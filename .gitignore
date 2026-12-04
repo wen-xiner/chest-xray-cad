@@ -1,0 +1,142 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# 虚拟环境
+.venv/
+venv/
+ENV/
+env/
+
+# 测试与类型检查缓存
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- Node / Vue ----------
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---------- 浏览器自动化产物 ----------
+.playwright-cli/
+
+# ---------- 医学影像数据（体积巨大，严禁入库）----------
+# ChestX-ray14 约 43GB（12 卷 PNG），SIIM-ACR 约 10GB（DICOM + 掩膜）。
+# 策略：图像本体一律不入库，只保留体积小的标注表、官方划分清单与下载脚本，
+# 使数据划分随代码固定，满足实验可复现要求。
+
+# 一级子项（含解压后的图像目录）全部排除
+ml/datasets/*
+!ml/datasets/.gitkeep
+
+# 放行：标签表、边界框标注、官方划分清单、元数据
+!ml/datasets/*.csv
+!ml/datasets/*.txt
+!ml/datasets/*.json
+
+# 兜底：即便后续调整上面的放行规则，影像本体也不得入库
+ml/datasets/**/*.png
+ml/datasets/**/*.jpg
+ml/datasets/**/*.jpeg
+ml/datasets/**/*.bmp
+ml/datasets/**/*.dcm
+ml/datasets/**/*.zip
+ml/datasets/**/*.tar
+ml/datasets/**/*.gz
+
+ml/data/raw/
+ml/data/processed/
+ml/data/*.csv
+*.dcm
+*.dicom
+*.nii
+*.nii.gz
+*.h5
+*.hdf5
+*.npz
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.safetensors
+
+# ---------- 运行期存储 ----------
+# storage 下全部是运行期产物：影像原图、缩略图缓存、模型权重、导出的报告 PDF。
+# 用通配排除 + 只放行目录本身与占位文件，避免以后新增子目录时漏配
+backend/storage/**
+!backend/storage/**/
+!backend/storage/**/.gitkeep
+
+# ---------- 本地数据库文件 ----------
+# 开发用 SQLite 库含测试账号与数据，不入库；正式数据走 MySQL
+backend/storage/*.db
+backend/storage/*.db-journal
+backend/storage/*.db-shm
+backend/storage/*.db-wal
+
+# ---------- 测试产物 ----------
+# 用例会生成独立库、落盘的影像样本与缩略图，均为运行期产物
+backend/tests/test.db
+backend/tests/storage/
+backend/tests/_samples/
+
+# ---------- 离线依赖轮子 ----------
+# 本机 pip 直连镜像会 403，用 _wheels/ 里的脚本抓轮子离线安装；
+# 其他机器直接 pip install -r requirements.txt 即可，这个目录无需入库
+_wheels/
+
+# ---------- 环境变量与凭据 ----------
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ---------- 日志与临时文件 ----------
+*.log
+logs/
+tmp/
+temp/
+
+# ---------- 实验记录 ----------
+mlruns/
+wandb/
+runs/
+outputs/
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
