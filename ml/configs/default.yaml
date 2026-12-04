@@ -1,0 +1,70 @@
+# 训练配置骨架，先跑通再看指标调参
+# 显存约束：单卡 8GB，批大小与分辨率以能跑起来为优先
+
+experiment:
+  name: mtl_baseline
+  seed: 42
+  output_dir: ./runs
+
+data:
+  # 数据集根目录，路径不入版本库
+  chestxray14_root: ./datasets/chestxray14
+  siim_root: ./datasets/siim_acr
+  # 划分清单固定保存，保证可复现
+  split_manifest: ./datasets/splits.json
+  cache_dir: ./data/processed
+  num_workers: 4
+
+  # 分类通路分辨率（224 或 320 二选一）
+  cls_size: 224
+  # 分割通路分辨率
+  seg_size: 512
+
+  augment:
+    horizontal_flip: true
+    rotation_degrees: 7
+    brightness: 0.15
+    contrast: 0.15
+    # 胸片不做垂直翻转，破坏解剖语义
+
+model:
+  encoder: resnet50
+  encoder_pretrained: true
+  decoder: unet
+  num_classes: 14
+  seg_classes: 1
+  dropout: 0.3
+
+loss:
+  cls:
+    type: weighted_cross_entropy
+    # 权重按各类正负样本比例逐类计算，运行时覆盖
+    class_weights: null
+  seg:
+    type: dice_bce
+    dice_weight: 0.5
+    bce_weight: 0.5
+  # 两个分支用可学习的不确定性加权融合，避免人工指定权重
+  multi_task:
+    type: uncertainty_weighting
+    init_log_sigma: 0.0
+
+train:
+  batch_size: 16
+  epochs_stage1: 10        # 分割分支单独预热
+  epochs_joint: 40         # 交替采样联合训练
+  lr: 0.0001
+  weight_decay: 0.00001
+  scheduler: cosine
+  warmup_epochs: 2
+  amp: true
+
+  # 交替采样比例（主数据集 : 分割子集）
+  sampling_ratio: [4, 1]
+
+eval:
+  cls_metrics: [auc_macro, auc_per_class, sensitivity, specificity]
+  seg_metrics: [dice, iou]
+  cam_iou_thresholds: [0.1, 0.3, 0.5]
+  # 热力图定位评测只在有边界框标注的 880 张影像上做
+  cam_eval_subset: bbox_annotated
