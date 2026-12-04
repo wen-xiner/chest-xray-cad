@@ -20,7 +20,7 @@
 chest-xray-cad/
 ├── backend/                  # FastAPI 服务
 │   ├── app/
-│   │   ├── api/v1/           # auth / images / analyses / reports / users / admin
+│   │   ├── api/v1/           # auth / images / analyses / reports / users / admin / model_versions
 │   │   ├── core/             # 配置、安全、病理标签体系
 │   │   ├── db/               # 基类、会话、初始化种子
 │   │   ├── models/           # ORM 实体（16 张表）
@@ -28,7 +28,7 @@ chest-xray-cad/
 │   │   ├── services/         # 影像解析、推理引擎、任务队列、报告生成、PDF
 │   │   └── main.py
 │   ├── storage/              # 影像 / 缓存 / 权重 / 归档 PDF（运行期产物，不入库）
-│   ├── tests/                # 85 个用例（标准库 unittest）
+│   ├── tests/                # 100 个用例（标准库 unittest）
 │   └── requirements.txt
 ├── frontend/                 # Vue 3 前端
 │   └── src/
@@ -101,7 +101,7 @@ New-NetFirewallRule -DisplayName "CXR Frontend" -Direction Inbound -LocalPort 51
 | 用户与权限（账号、角色、权限、停用、重置密码） | 完成 | 完成 |
 | 影像数据管理（上传、解析、检索、质量初检） | 完成 | 完成 |
 | 智能分析（任务队列、进度轮询、结果落库、热力图/掩膜） | 完成（引擎为假模型） | 完成 |
-| 结果可视化（三层叠加、窗宽窗位、病灶定位） | 完成 | 完成 |
+| 结果可视化（三层叠加、窗宽窗位、病灶定位） | 完成 | 完成（调窗为前端本地重算，零网络往返） |
 | 诊断报告（草稿生成、编辑、提交、双签、PDF 归档） | 完成 | 完成 |
 | 系统与模型管理（审计日志） | 完成 | 完成 |
 | 系统与模型管理（模型版本导入/启用回退、按类别配阈值） | 完成（接口已实现并测试） | 完成（启用/回退/上传/阈值编辑） |
@@ -113,8 +113,9 @@ New-NetFirewallRule -DisplayName "CXR Frontend" -Direction Inbound -LocalPort 51
 ## 当前状态与限制
 
 - **推理引擎是假模型**。`services/inference.py` 里的 `MockEngine` 输出与输入相关且可复现，
-  但没有任何医学意义。真实模型导出 ONNX 后，把权重放进 `storage/models/`，
-  在模型版本表登记并启用即可切换，业务代码不需要改动（`get_engine()` 按权重是否存在自动选择）。
+  但没有任何医学意义。真实模型训练完成后由 `export_onnx.py --register` 直接登记，
+  或在「系统管理 → 模型版本」上传权重，确认指标后启用即切换，业务代码不需要改动
+  （`get_engine()` 按权重是否存在自动选择）。
 - **算法线脚本已就绪、训练待 GPU 机器**：`ml/scripts/` 覆盖数据管线（患者级划分、SIIM RLE 掩膜解码、
   小尺寸缓存）、双任务训练（ResNet50+U-Net 共享编码器，可切 DenseNet-121 做对照）、ONNX 导出与版本登记。
   不依赖 torch 的部分已由 `ml/tests/` 的 101 个用例验证；torch 相关脚本需在 GPU 机器上先跑
@@ -131,15 +132,40 @@ cd backend
 .venv/Scripts/python.exe -m unittest discover -s tests -p "test_*.py"
 ```
 
-覆盖认证与鉴权、影像上传与检索、分析任务全链路、报告流转与双签、用户管理与审计，
-共 85 个用例。前端暂无自动化测试。
+覆盖认证与鉴权、影像上传与检索（含原始像素接口）、分析任务全链路、报告流转与双签、
+用户管理与审计、模型版本管理（导入/启用/回退/阈值），共 100 个用例。前端暂无自动化测试，
+以 `npm run build` 与关键页面的手工验证为准。
+
+## 训练与接入（在 GPU 机器上执行）
+
+系统侧已铺好整条链路，训练机接手后按顺序执行：
+
+```bash
+pip install -r ml/requirements.txt
+
+python ml/scripts/prepare_data.py            # 核对官方数字 + 患者级划分（产出 ml/datasets/patient_splits.json）
+python ml/scripts/dataset.py --check         # 影像索引自检（先解压数据集，路径写进 ml/configs/default.yaml）
+python ml/scripts/dataset.py --build-cache --seg   # 生成 224 分类缓存与 512 分割缓存
+
+python ml/scripts/train.py --dry-run         # 结构自检：前向形状 / 反传 / 显存，必须先过这一步
+python ml/scripts/train.py --exp-name baseline     # 主实验：ResNet50 + U-Net 双任务
+python ml/scripts/train.py --no-seg --exp-name resnet50_cls_only        # 对照：单分类
+python ml/scripts/train.py --encoder densenet121 --no-seg --exp-name d121_cls  # 对照：换骨干
+
+python ml/scripts/export_onnx.py --checkpoint runs/<exp>/best.pt --verify --register \
+    --base-url http://<服务机IP>:8000 --token <管理员JWT>
+```
+
+`--register` 会把版本登记进系统（同时校验标签顺序防止类别错位），登记后默认停用，
+在「系统管理 → 模型版本」里确认指标后点「启用」即接入推理，业务代码零改动。
+训练脚本在本机（无 GPU）只做过语法与结构审查，`--dry-run` 是上真数据前的第一道验证。
 
 ## 数据集
 
 | 数据集 | 规模 | 用途 |
 |---|---|---|
 | NIH ChestX-ray14 | 112,120 张，14 类多标签，984 个边界框 | 分类训练与评测、热力图定位评测 |
-| SIIM-ACR 气胸分割 | 12,047 张，含像素级掩膜 | 分割分支训练与 Dice 评测 |
+| SIIM-ACR 气胸分割 | 12,047 张，阳性 2,669，掩膜以 RLE 编码随 csv 发布 | 分割分支训练与 Dice 评测 |
 
 两者均无需资格申请。国内可从 HuggingFace 镜像获取（`hf-mirror.com`，仓库 `alkzar90/NIH-Chest-X-ray-dataset`），
 Kaggle 亦可但下载需先完成手机验证。数据集**不入版本库**。
