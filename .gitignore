@@ -74,6 +74,9 @@ ml/datasets/**/*.gz
 ml/data/raw/
 ml/data/processed/
 ml/data/*.csv
+# data_stats.json 是 prepare_data.py 的运行期报表，随划分参数变化；
+# 划分本身已由 ml/datasets/patient_splits.json 固定，报表不必入库
+ml/data/*.json
 *.dcm
 *.dicom
 *.nii
@@ -129,6 +132,11 @@ mlruns/
 wandb/
 runs/
 outputs/
+
+# ---------- 工作区工具目录 ----------
+# .workbuddy/ 是本地 AI 协作工具的工作目录（记忆、临时产物），不属于项目资产。
+# 整目录排除而非只排 memory/，避免以后工具新增子目录时漏配被推上去。
+.workbuddy/
 
 # ---------- 编辑器 / 系统 ----------
 .vscode/*
