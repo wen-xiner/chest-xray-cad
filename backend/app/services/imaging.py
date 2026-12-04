@@ -306,3 +306,81 @@ def make_thumbnail(src: str | Path, dst: str | Path) -> tuple[int, int]:
 
 def make_cache(src: str | Path, dst: str | Path, size: int = 512) -> tuple[int, int]:
     return save_preview(src, dst, max_size=size)
+
+
+# ---------------------------------------------------------------- 原始像素提取
+#
+# 服务端渲染窗宽窗位的根本缺陷：前端每拖一次滑块都要发一次请求，
+# 网络一慢调窗就跟手性全无。把原始灰度一次性交给前端、在浏览器本地
+# 重算窗值，调窗就是纯本地计算，零延迟。
+#
+# 统一输出 int16：DICOM 的 12~16bit 与 PNG 的 8bit 在前端走同一条
+# 映射路径，前端不需要按格式分叉。值域超出 int16 的场景（CT 的 HU
+# 可能到 ±30000 之外）在此截断——本系统只处理胸片 CR/DX，不会触及。
+
+
+def extract_gray16(path: str | Path) -> tuple[np.ndarray, dict]:
+    """提取原始灰度（应用 Rescale 后、未加窗、未反转），返回 (int16 数组, 元数据)。
+
+    三个刻意的设计决定：
+
+    1. 不做窗宽窗位——窗值是前端实时算的，服务端加窗等于白传；
+    2. 不做 MONOCHROME1 反转——反转属于显示层（presentation LUT），
+       应发生在 VOI 映射之后，由前端完成，否则窗值的语义会被破坏；
+    3. 应用 RescaleSlope/Intercept——窗宽窗位定义在标定值上而不是存储值上，
+       不做这一步，设备标定不为 1/0 的影像窗值会整体偏移。
+    """
+    path = Path(path)
+    suffix = path.suffix.lower()
+
+    if suffix in DICOM_SUFFIXES:
+        try:
+            ds = pydicom.dcmread(str(path))
+            array = ds.pixel_array
+        except Exception as exc:  # noqa: BLE001
+            raise CorruptImageError(f"DICOM 像素读取失败：{exc}") from exc
+
+        if array.ndim > 2:
+            array = array[0] if array.ndim == 3 else array[..., 0]
+
+        slope = float(_first(ds.get("RescaleSlope")) or 1.0)
+        intercept = float(_first(ds.get("RescaleIntercept")) or 0.0)
+        data = array.astype(np.float32) * slope + intercept
+
+        center = _to_float(ds.get("WindowCenter"))
+        width = _to_float(ds.get("WindowWidth"))
+        meta = {
+            "invert": (_to_text(ds.get("PhotometricInterpretation")) or "") == "MONOCHROME1",
+            "default_center": center,
+            "default_width": width,
+        }
+    elif suffix in RASTER_SUFFIXES:
+        try:
+            with Image.open(path) as img:
+                data = np.asarray(img.convert("L"), dtype=np.float32)
+        except Exception as exc:  # noqa: BLE001
+            raise CorruptImageError(f"影像读取失败：{exc}") from exc
+
+        meta = {"invert": False, "default_center": None, "default_width": None}
+    else:
+        raise UnsupportedFormatError(f"不支持的影像格式：{suffix or '(无后缀)'}")
+
+    if data.size == 0:
+        raise CorruptImageError("影像像素为空")
+
+    # 默认窗值交给分位数拉伸：比 min/max 稳，坏点不会把窗撑爆。
+    # 这个值只用于前端滑块的初始位置与「复位」，不参与后续调窗。
+    low = float(np.percentile(data, 0.5))
+    high = float(np.percentile(data, 99.5))
+    meta["data_low"] = low
+    meta["data_high"] = high
+    if meta["default_center"] is None or meta["default_width"] is None:
+        if high - low < 1e-6:
+            low, high = float(data.min()), float(data.max())
+        meta["default_center"] = (low + high) / 2.0
+        meta["default_width"] = max(high - low, 1.0)
+
+    clipped = np.clip(data, -32768, 32767).astype(np.int16)
+    meta["width"] = int(clipped.shape[1])
+    meta["height"] = int(clipped.shape[0])
+    return clipped, meta

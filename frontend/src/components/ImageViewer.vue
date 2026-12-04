@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
-import { fetchThumbnail } from '@/api/images'
+import { fetchRawPixels, fetchThumbnail } from '@/api/images'
 
 const props = defineProps({
   image: { type: Object, default: null },
@@ -14,10 +14,10 @@ const props = defineProps({
 
 const emit = defineEmits(['select-lesion'])
 
-const PREVIEW_SIZE = 800
 const STAGE_PADDING = 20
 
 const stageRef = ref(null)
+const displayCanvas = ref(null)
 const canvasSize = reactive({ width: 0, height: 0 })
 
 const pixelSrc = ref('')
@@ -33,10 +33,54 @@ const windowCenter = ref(0)
 const windowWidth = ref(0)
 const dirtyWindow = ref(false)
 
+/**
+ * 原始灰度缓存：一次拉取后，调窗是纯浏览器计算。
+ *
+ * 服务端渲染的根本缺陷是每拖一次滑块都要发一次请求，网络一慢跟手性全无。
+ * 这里在后台拉 gzip 压缩的 int16 原始像素，就绪后切换为本地渲染；
+ * 未就绪（或浏览器不支持 DecompressionStream）时回退到旧的服务端路径，
+ * 保证功能不因改造而退化。
+ */
+const raw = reactive({
+  ready: false,
+  loading: false,
+  data: null,
+  width: 0,
+  height: 0,
+  invert: false,
+  defaultCenter: 0,
+  defaultWidth: 1,
+  dataLow: 0,
+  dataHigh: 1,
+})
+
 let objectUrl = ''
 let debounceTimer = null
 let requestSeq = 0
+let rawSeq = 0
 let resizeObserver = null
+let rafId = null
+const offscreen = typeof document !== 'undefined' ? document.createElement('canvas') : null
+
+/** 只有带定位框的病灶才能画在图上 */
+const boxLesions = computed(() =>
+  props.lesions.filter(
+    (item) =>
+      item.bbox_x != null && item.bbox_y != null && item.bbox_w != null && item.bbox_h != null,
+  ),
+)
+
+const hasWindow = computed(() => Boolean(props.image?.window_width))
+const canAdjustWindow = computed(() => Boolean(props.image?.id))
+const layerReady = computed(() => raw.ready || Boolean(pixelSrc.value))
+
+// 滑块范围跟着影像值域走：8bit PNG 是 0-255 量级，16bit DICOM 是 0-4095 量级，
+// 固定 0-4000 会让 PNG 的滑块几乎不可用
+const widthMax = computed(() =>
+  raw.ready ? Math.max(256, Math.round((raw.dataHigh - raw.dataLow) * 2)) : 4000,
+)
+const centerMax = computed(() => (raw.ready ? Math.max(512, Math.round(raw.dataHigh)) : 4000))
+const centerMin = computed(() => (raw.ready ? Math.min(0, Math.round(raw.dataLow)) : 0))
 
 /**
  * 画布尺寸由容器实测尺寸与影像比例算出。
@@ -60,18 +104,10 @@ function computeCanvasSize() {
   }
   canvasSize.width = Math.round(width)
   canvasSize.height = Math.round(height)
+  drawDisplay()
 }
 
-/** 只有带定位框的病灶才能画在图上 */
-const boxLesions = computed(() =>
-  props.lesions.filter(
-    (item) =>
-      item.bbox_x != null && item.bbox_y != null && item.bbox_w != null && item.bbox_h != null,
-  ),
-)
-
-const hasWindow = computed(() => Boolean(props.image?.window_width))
-const canAdjustWindow = computed(() => Boolean(props.image?.id))
+// ---------------------------------------------------------------- 服务端渲染（回退路径）
 
 function releasePixels() {
   if (objectUrl) {
@@ -92,15 +128,15 @@ async function loadPixels() {
   pixelLoading.value = true
   pixelError.value = ''
 
-  const params = { size: PREVIEW_SIZE }
-  if (dirtyWindow.value) {
+  const params = { size: 800 }
+  if (dirtyWindow.value && !raw.ready) {
     params.window_center = Math.round(windowCenter.value)
     params.window_width = Math.round(windowWidth.value)
   }
 
   try {
     const blob = await fetchThumbnail(props.image.id, params)
-    if (seq !== requestSeq) return
+    if (seq !== requestSeq || raw.ready) return
     const nextUrl = URL.createObjectURL(blob)
     const previous = objectUrl
     objectUrl = nextUrl
@@ -119,17 +155,101 @@ function scheduleWindowLoad() {
   debounceTimer = setTimeout(loadPixels, 280)
 }
 
+// ---------------------------------------------------------------- 本地渲染
+
+async function loadRaw() {
+  if (!props.image?.id || typeof DecompressionStream === 'undefined') return
+
+  const seq = ++rawSeq
+  raw.loading = true
+  try {
+    const pixels = await fetchRawPixels(props.image.id)
+    if (seq !== rawSeq) return
+    Object.assign(raw, pixels, { ready: true, loading: false })
+
+    // 初次就绪后窗值切到原始值域：DICOM 自带窗值优先，其次用分位数拉伸
+    if (!dirtyWindow.value) {
+      windowCenter.value = Math.round(props.image.window_center ?? raw.defaultCenter)
+      windowWidth.value = Math.round(props.image.window_width ?? raw.defaultWidth)
+    }
+    renderWindow()
+    // 服务端图不再需要，释放掉避免占内存
+    releasePixels()
+  } catch {
+    // 静默降级：继续用服务端渲染路径
+    if (seq === rawSeq) raw.loading = false
+  }
+}
+
+function renderWindow() {
+  if (!raw.ready || !raw.data || !offscreen) return
+  const w = raw.width
+  const h = raw.height
+  if (offscreen.width !== w) offscreen.width = w
+  if (offscreen.height !== h) offscreen.height = h
+
+  const ctx = offscreen.getContext('2d')
+  const imageData = ctx.createImageData(w, h)
+  const out = imageData.data
+  const src = raw.data
+  const low = windowCenter.value - windowWidth.value / 2
+  const scale = 255 / Math.max(windowWidth.value, 1)
+  const invert = raw.invert
+
+  // VOI 线性映射：低窗截为黑、高窗截为白；MONOCHROME1 在映射后再反转，
+  // 与 DICOM 的 presentation LUT 顺序一致，窗值语义不受反转影响
+  for (let i = 0, n = src.length; i < n; i += 1) {
+    let v = (src[i] - low) * scale
+    if (v < 0) v = 0
+    else if (v > 255) v = 255
+    if (invert) v = 255 - v
+    const o = i * 4
+    out[o] = v
+    out[o + 1] = v
+    out[o + 2] = v
+    out[o + 3] = 255
+  }
+  ctx.putImageData(imageData, 0, 0)
+  drawDisplay()
+}
+
+function drawDisplay() {
+  const canvas = displayCanvas.value
+  if (!canvas || !raw.ready || !offscreen) return
+  if (canvas.width !== canvasSize.width) canvas.width = canvasSize.width
+  if (canvas.height !== canvasSize.height) canvas.height = canvasSize.height
+  const ctx = canvas.getContext('2d')
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.drawImage(offscreen, 0, 0, canvas.width, canvas.height)
+}
+
+function scheduleLocalRender() {
+  if (rafId) return
+  rafId = requestAnimationFrame(() => {
+    rafId = null
+    renderWindow()
+  })
+}
+
 function onWindowChange() {
   dirtyWindow.value = true
-  scheduleWindowLoad()
+  if (raw.ready) {
+    // 本地重算，rAF 节流到每帧一次，拖动全程跟手
+    scheduleLocalRender()
+  } else {
+    scheduleWindowLoad()
+  }
 }
 
 function resetWindow() {
   if (!props.image) return
-  windowCenter.value = props.image.window_center ?? Math.round((props.image.width || 0) / 2)
-  windowWidth.value = props.image.window_width ?? 2000
+  windowCenter.value = Math.round(
+    props.image.window_center ?? (raw.ready ? raw.defaultCenter : 2048),
+  )
+  windowWidth.value = Math.round(props.image.window_width ?? (raw.ready ? raw.defaultWidth : 2000))
   dirtyWindow.value = false
-  loadPixels()
+  if (raw.ready) renderWindow()
+  else loadPixels()
 }
 
 function lesionStyle(lesion) {
@@ -146,11 +266,16 @@ watch(
   () => {
     releasePixels()
     dirtyWindow.value = false
+    rawSeq += 1 // 让在途的 raw 响应作废
+    raw.ready = false
+    raw.data = null
+    raw.loading = false
     if (props.image) {
       windowCenter.value = props.image.window_center ?? Math.round((props.image.width || 0) / 2)
       windowWidth.value = props.image.window_width ?? 2000
       computeCanvasSize()
       loadPixels()
+      loadRaw()
     }
   },
   { immediate: true },
@@ -166,6 +291,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
+  if (rafId) cancelAnimationFrame(rafId)
   if (resizeObserver) resizeObserver.disconnect()
   releasePixels()
 })
@@ -181,18 +307,20 @@ onBeforeUnmount(() => {
         class="canvas"
         :style="{ width: `${canvasSize.width}px`, height: `${canvasSize.height}px` }"
       >
-        <img v-if="pixelSrc" class="layer pixel" :src="pixelSrc" alt="影像" />
+        <!-- 本地渲染就绪后 canvas 接管，img 仅作首屏快速显示与降级 -->
+        <canvas v-show="raw.ready" ref="displayCanvas" class="layer pixel"></canvas>
+        <img v-if="!raw.ready && pixelSrc" class="layer pixel" :src="pixelSrc" alt="影像" />
 
         <!-- 热力图与掩膜由后端按原图尺寸渲染，三层同尺寸叠加即对齐 -->
         <img
-          v-if="pixelSrc && heatmapUrl && showHeatmap"
+          v-if="layerReady && heatmapUrl && showHeatmap"
           class="layer heat"
           :src="heatmapUrl"
           :style="{ opacity: heatOpacity }"
           alt="模型热力图"
         />
         <img
-          v-if="pixelSrc && maskUrl && showMask"
+          v-if="layerReady && maskUrl && showMask"
           class="layer mask"
           :src="maskUrl"
           alt="病灶掩膜"
@@ -209,16 +337,16 @@ onBeforeUnmount(() => {
           <span class="bbox-label">{{ lesion.label_name }} {{ (lesion.confidence * 100).toFixed(0) }}%</span>
         </div>
 
-        <div v-if="pixelLoading" class="overlay">
-          <span>渲染中…</span>
+        <div v-if="pixelLoading || raw.loading" class="overlay">
+          <span>{{ raw.loading ? '加载原始像素…' : '渲染中…' }}</span>
         </div>
-        <div v-else-if="pixelError" class="overlay error">{{ pixelError }}</div>
+        <div v-else-if="pixelError && !layerReady" class="overlay error">{{ pixelError }}</div>
         <div v-else-if="resultLoading" class="overlay">
           <span>分析结果加载中…</span>
         </div>
       </div>
 
-      <div v-if="image && !pixelSrc && !pixelLoading && !pixelError" class="empty">
+      <div v-if="image && !layerReady && !pixelLoading && !raw.loading && !pixelError" class="empty">
         影像文件缺失
       </div>
     </div>
@@ -258,8 +386,8 @@ onBeforeUnmount(() => {
         <input
           v-model.number="windowWidth"
           type="range"
-          min="100"
-          max="4000"
+          min="1"
+          :max="widthMax"
           step="10"
           class="slider"
           :disabled="!canAdjustWindow"
@@ -271,8 +399,8 @@ onBeforeUnmount(() => {
         <input
           v-model.number="windowCenter"
           type="range"
-          min="0"
-          max="4000"
+          :min="centerMin"
+          :max="centerMax"
           step="10"
           class="slider"
           :disabled="!canAdjustWindow"
@@ -285,7 +413,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <span v-if="!hasWindow" class="note">该影像无 DICOM 窗值，当前按分位数拉伸显示</span>
+      <span v-if="raw.ready" class="note ok">本地调窗</span>
+      <span v-else-if="!hasWindow" class="note">该影像无 DICOM 窗值，当前按分位数拉伸显示</span>
     </div>
   </div>
 </template>
@@ -481,6 +610,10 @@ onBeforeUnmount(() => {
   margin-left: auto;
   font-size: 11px;
   color: var(--color-warning);
+}
+
+.note.ok {
+  color: #15803d;
 }
 
 @media (max-width: 1180px) {

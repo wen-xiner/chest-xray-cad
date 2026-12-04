@@ -359,6 +359,39 @@ class ImageModuleTestCase(unittest.TestCase):
         self.assertEqual(body["skipped"], 1)
         self.assertEqual(body["failed"], 0)
 
+    def test_99_raw_pixels_for_local_windowing(self) -> None:
+        """前端本地调窗的数据源：gzip int16 + 元数据响应头。
+
+        本接口是调窗本地化的地基：宽度、高度、解压后字节数三者必须自洽，
+        否则前端 Int16Array 直接构错形状，整幅影像花屏。
+        """
+        import gzip
+
+        import numpy as np
+
+        image_id = self._first_image_id()
+        resp = self.client.get(f"/api/v1/images/{image_id}/pixels", headers=self.headers)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertIn("octet-stream", resp.headers["content-type"])
+
+        width = int(resp.headers["x-image-width"])
+        height = int(resp.headers["x-image-height"])
+        self.assertGreater(width, 0)
+        self.assertGreater(height, 0)
+
+        array = np.frombuffer(gzip.decompress(resp.content), dtype=np.int16)
+        self.assertEqual(array.size, width * height, "像素数与宽高不一致")
+
+        # 复位参数与值域必须存在，前端滑块范围依赖它们
+        self.assertIn("x-default-center", resp.headers)
+        self.assertIn("x-default-width", resp.headers)
+        self.assertIn("x-data-low", resp.headers)
+
+        # 第二次访问命中磁盘缓存，内容一致
+        resp2 = self.client.get(f"/api/v1/images/{image_id}/pixels", headers=self.headers)
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(resp2.content, resp.content)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

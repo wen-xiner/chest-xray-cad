@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
 from datetime import date, datetime, timedelta
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
@@ -527,6 +528,58 @@ def get_pixel(
 
     media = "application/dicom" if record.file_format == "dicom" else "image/png"
     return FileResponse(source, media_type=media, filename=record.file_name)
+
+
+@router.get("/{image_id}/pixels", summary="原始灰度像素（gzip int16，供前端本地调窗）")
+def get_raw_pixels(
+    image_id: int,
+    user: User = Depends(require_permission("image:read")),
+    db: Session = Depends(get_db),
+) -> Response:
+    """返回应用 Rescale 后、未加窗的原始灰度，int16 小端、gzip 压缩。
+
+    元数据走响应头而不是 JSON 包裹：二进制体保持裸流，前端用
+    DecompressionStream 解压后直接构 Int16Array，不需要中间解析层。
+
+    与 /pixel 的分工：/pixel 给的是原始文件（DICOM 前端根本解不了），
+    本接口给的是「解好、拍平、压缩」的灰度数组。落盘缓存一份，
+    DICOM 解码不便宜（3000×3000 约一秒），同一影像第二次访问必须走缓存。
+    """
+    record = _load_image(db, image_id)
+    source = _abs_path(record.file_path)
+    if source is None or not source.exists():
+        raise HTTPException(status_code=404, detail="影像文件缺失")
+
+    cache_path = settings.cache_dir / "pixels" / f"{record.id}.bin.gz"
+    meta_path = cache_path.with_suffix(".json")
+
+    if cache_path.exists() and meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        payload = cache_path.read_bytes()
+    else:
+        try:
+            array, meta = imaging.extract_gray16(source)
+        except imaging.ImageSourceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        import gzip
+
+        payload = gzip.compress(array.tobytes(order="C"), compresslevel=6)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(payload)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+    headers = {
+        "X-Image-Width": str(meta["width"]),
+        "X-Image-Height": str(meta["height"]),
+        "X-Image-Invert": "1" if meta.get("invert") else "0",
+        "X-Default-Center": f"{meta['default_center']:.2f}",
+        "X-Default-Width": f"{meta['default_width']:.2f}",
+        "X-Data-Low": f"{meta.get('data_low', 0):.2f}",
+        "X-Data-High": f"{meta.get('data_high', 1):.2f}",
+        "Cache-Control": "private, max-age=86400",
+    }
+    return Response(content=payload, media_type="application/octet-stream", headers=headers)
 
 
 @router.patch("/{image_id}/quality", response_model=ImageOut, summary="影像质量初检")
